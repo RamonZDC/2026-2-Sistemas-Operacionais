@@ -143,13 +143,11 @@ _f_hw_halt:
         halt
         ret
 
-; void instala_vetores(int pt): grava pt no campo cs (n*8+4) dos vetores.
-; A CPU NAO desliga o bit P numa interrupcao: ela carrega esse campo em s4,
-; que passa a ser a tabela de paginas usada pelo tratador.
+; void instala_vetores(void): os handlers executam com paginacao desligada
+; e segmentacao plana durante a interrupcao; portanto cs dos vetores fica
+; em zero. O rete restaura o s4/s6 paginados do processo interrompido.
 _f_instala_vetores:
-        push    bp
-        ld      bp, sp
-        ld      r0, (bp+4)
+        ldq     r0, 0
         st      r0, (12)                ; 1
         st      r0, (20)                ; 2
         st      r0, (28)                ; 3
@@ -169,8 +167,6 @@ _f_instala_vetores:
         st      r0, (32)
         ld      r0, isr_exc5
         st      r0, (40)
-        ld      sp, bp
-        pop     bp
         ret
 
 ; void ativa_paginacao(int pt): monta um quadro e usa rete para trocar
@@ -205,6 +201,83 @@ _f_ativa_paginacao:
         ld      sp, QUADRO_INT
         rete
 _ap_volta:
+        ld      sp, bp
+        pop     bp
+        ret
+
+; void copia_pagina_janela(int *origem): called with P=0 by the page-fault
+; handler. Temporarily enables the kernel page table so 0xFE00 maps to the
+; physical frame selected in pt_kernel[255], then returns with P=0.
+_f_copia_pagina_janela:
+        push    bp
+        ld      bp, sp
+        ld      r1, _g_quadro_aux
+        ldq     r0, 0
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        ld      r0, bp
+        st      r0, (r1+)
+        ld      r0, sp
+        st      r0, (r1+)
+        ld      r0, _copia_janela_paginada
+        st      r0, (r1+)
+        ld      r0, 0xF000
+        st      r0, (r1+)
+        ldq     r0, 0
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        ld      r0, _g_pt_kernel
+        st      r0, (r1+)
+        ldq     r0, 0
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        ld      r1, _g_quadro_aux
+        ld      sp, r1
+        rete
+
+_copia_janela_paginada:
+        ld      r1, (bp+4)
+        ld      r2, 0xFE00
+        ld      r3, 256
+_copia_janela_laco:
+        ld      r0, (r1+)
+        st      r0, (r2+)
+        addq    r3, -1
+        jmpc    nz, _copia_janela_laco
+
+        ld      r1, _g_quadro_aux
+        ldq     r0, 0
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        ld      r0, bp
+        st      r0, (r1+)
+        ld      r0, sp
+        st      r0, (r1+)
+        ld      r0, _copia_janela_plana
+        st      r0, (r1+)
+        ld      r0, 0xB000
+        st      r0, (r1+)
+        ldq     r0, 0
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        st      r0, (r1+)
+        ld      r1, _g_quadro_aux
+        ld      sp, r1
+        rete
+
+_copia_janela_plana:
         ld      sp, bp
         pop     bp
         ret
@@ -286,6 +359,12 @@ _geo_espera:
 ; int hw_cnt_console(void)
 _f_hw_cnt_console:
         ld      r0, (contagem_console)
+        ret
+
+; int hw_tiques(void): contador_tiques da BIOS (um incremento por
+; interrupcao de relogio) -- base das metricas de tempo da Parte III
+_f_hw_tiques:
+        ld      r0, (contador_tiques)
         ret
 
         .data

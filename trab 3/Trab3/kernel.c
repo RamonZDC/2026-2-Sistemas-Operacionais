@@ -32,7 +32,9 @@
 
 #define ALG_FIFO 1
 #define ALG_LRU 2
-#define NQC 64               /* quadros de codigo rastreados; ajuste */
+#ifndef NQC
+#define NQC 128              /* quadros de codigo rastreados (FIFO/LRU) */
+#endif
 
 #ifndef PERIODO_RELOGIO
 #define PERIODO_RELOGIO 10000
@@ -105,8 +107,9 @@ int  hw_con_disponivel(void);
 int  hw_con_le(void);
 void hw_putc(int c);
 void hw_halt(void);
-void instala_vetores(int pt);
+void instala_vetores(void);
 void ativa_paginacao(int pt);
+void copia_pagina_janela(int *origem);
 int *int_para_ptr(int v);
 void disco_le(int face, int trilha, int setor, int destino);
 void disco_escreve(int face, int trilha, int setor, int origem);
@@ -119,6 +122,8 @@ void nl(void);
 /* Da parte III */
 void disco_escreve(int face, int trilha, int setor, int origem);
 int  disco_erro(void);
+int  hw_tiques(void);       /* contador_tiques da BIOS (ponte.asm) */
+int  trata_falta_codigo(int slot, int ip);
 void disco_geometria(int destino);
 
 void ocioso(void);
@@ -130,43 +135,51 @@ void ocioso(void);
 /* Entrada da tabela de processos. O pid NAO e o indice: o indice e
    reaproveitado quando o processo morre, o pid e um numero de serie. */
 struct Proc {
-    int estado;       /* ST_xxx                                         */
-    int pid;
-    int motivo;       /* B_xxx, valido se bloqueado                     */
+    int estado;       /* ST_xxx                                                                         */
+    int pid;          /* Process ID                                                                     */
+    int motivo;       /* B_xxx, valido se bloqueado. Explica porque foi bloqueado.                      */
     int alvo;         /* pid esperado, se B_ESPERA                      */
     int dado;         /* caractere pendente, se B_ESCR                  */
     int prio;         /* prioridade em milesimos (menor = melhor)       */
     int seq;          /* ordem de bloqueio (FIFO entre bloqueados)      */
-    int quadro[16];   /* contexto salvo: r0-r4,bp,sp,ip,sr,s1,s2,s3,cs,cl,ds,dl */
+    int quadro[16];   /* contexto salvo: r0-r4,bp,sp,ip,sr,s1,s2,s3,s4/pt,cs,cl,ds,dl. q[12] é o pt. q[o] pode guardar o valor de retorno da syscall*/
 };
 
-/* Metricas por pid (indice pid-1). Sobrevivem a morte do processo. */
+/* Metricas por pid (indice pid-1). Sobrevivem a morte do processo. É o histórico do PID*/
 struct Hist {
-    int prog;
-    int vivo;         /* 0 nunca criado, 1 vivo, 2 terminou             */
-    int criado;
-    int fim;
-    int preempcoes;
-    int n[4];         /* vezes que entrou em cada estado (1..3)         */
-    int t[4];         /* ticks em cada estado (1..3)                    */
-    int t_ini;        /* quando entrou no estado atual                  */
-    int t_desb;       /* quando foi desbloqueado (-1 = nao pendente)    */
-    int resp_soma;
-    int resp_n;
-    int faltas;
+    int prog;         
+    int vivo;         /* 0 nunca criado, 1 vivo, 2 terminou                     */
+    int criado;       /* Quando foi criado                                      */
+    int fim;          /* Quando terminou                                        */
+    int preempcoes;   /* Número de Preempcoes                                   */
+    int n[4];         /* vezes que entrou em cada estado (1..3)                 */
+    int t[4];         /* ticks em cada estado (1..3)                            */
+    int t_ini;        /* tempo no estado atual                                  */
+    int t_desb;       /* tempo ate que foi desbloqueado (-1 = nao pendente)     */
+    int resp_soma;    /* tempo total de resposta                                */
+    int resp_n;       /* numero de respostas                                    */
+    int faltas;       /* faltas de pagina de codigo atendidas                   */
+    int perdidas;     /* paginas suas tomadas por substituicao                  */
 };
 
 struct QC {
-    int slot;      /* dono (indice em tab); -1 = entrada livre */
-    int pag;       /* pagina virtual de codigo */
-    int chegada;   /* ordem de carga (FIFO) */
-    int cont;      /* contador de envelhecimento (LRU), 0..255 */
+    int slot;      /* dono (indice em tab); -1 = entrada livre                  */
+    int pag;       /* pagina virtual de codigo                                  */
+    int chegada;   /* ordem de carga (FIFO)                                     */
+    int cont;      /* contador de envelhecimento (LRU), 0..255                  */
+    int modif;     // Página modificada
 };
 
 struct QC qc[NQC];
 int ordem_chegada;
 int faltas_total;
 int substituicoes;
+int limite_efetivo;          // LIMITE_QUADROS ja limitado a 1920
+int min_livres;              // menor valor de quadros_livres (pico de uso)
+int leituras_disco;          // setores lidos (cargas de pagina)
+int escritas_disco;          // setores escritos (swap de paginas tipo 3)
+int mortes_sem_quadro;       // processos terminados por falta de quadro
+int criacoes_negadas;        // cria_processo recusado por falta de quadro
 struct Proc tab[MAX_PROC];
 struct Hist hist[MAX_PID];
 int pilha_ocioso[16];
@@ -175,7 +188,8 @@ int pilha_ocioso[16];
 int pt_kernel[256];          // Guarda onde está a memória que o kernel vê
 int mapa[128];               // Guarda quais quadros estão ocupados / 0 = livre / 1 = ocupado
 int quadros_livres;          // Guarda a quantidade de quadros livres
-int tab_pag[1280];           // MAX_PROC * 256
+int tab_pag[1280];           // MAX_PROC * 256. É a tabela de páginas dos processos. Cada processo tem 256 entradas
+int quadro_aux[16];
 int buf_disco[256];        /* destino do disco, abaixo de 64 KB */
 /* por programa: face, trilha, setor inicial, paginas (preencher) */
 int disco[48];               // N_PROGS * 4
@@ -301,9 +315,9 @@ void sai_ocioso(void)
 
 /* Quadro do "processo ocioso": codigo supervisor que gira com
    interrupcoes habilitadas, para o relogio continuar a chegar. */
-void monta_quadro_ocioso(int *q)
-{
-    int i;
+void monta_quadro_ocioso(int *q)    // De um jeito bem chinelo, é basicamente aquela parada do SO checar o próprio computador
+{                                   // se não tem que fazer alguma coisa, mas nesse caso, literalmente não tem nada pra fazer.
+    int i;                          // A ideia é a mesma, só se aplica numa situação diferente que não tem nada a ver. (creio)
     for (i = 0; i < 16; i++) {
         q[i] = 0;
     }
@@ -317,23 +331,30 @@ void monta_quadro_ocioso(int *q)
 void quadros_inicia(void)
 {
     int i;
+    int n;
     for (i = 0; i < 128; i++) mapa[i] = 0;
-    for (i = 0; i < 8; i++) mapa[i] = 0xFFFF;
-    quadros_livres = LIMITE_QUADROS;
+    for (i = 0; i < 8; i++) mapa[i] = 0xFFFF; // Marca como ocupado os primeiros 128 quadros, que dá, ai, umas 16 palavras (int eh 2 bytes aqui neste *emoji raio SO *emoji raio)
+    n = LIMITE_QUADROS;
+    if (n > 1920) n = 1920;     /* 2048 quadros - 128 do kernel */
+    if (n < 0) n = 0;
+    quadros_livres = n;
+    limite_efetivo = n;
+    min_livres = n;
 }
 
 int quadro_aloca(void)
 {
-    if(quadros_livres <= 0 ) return -1;
     int i;
     int b;
     int mascara;
+    if (quadros_livres <= 0) return -1;
     for (i = 8; i < 128; i++) {
         for (b = 0; b < 16; b++) {
             mascara = 1 << b;
             if ((mapa[i] & mascara) == 0) {
                 mapa[i] = mapa[i] | mascara;
                 quadros_livres--;
+                if (quadros_livres < min_livres) min_livres = quadros_livres;
                 return i * 16 + b;
             }
         }
@@ -354,25 +375,28 @@ void quadro_libera(int q)
     }
 }
 
-void qc_registra(int slot, int pag)
+/* primeira entrada livre de qc, ou -1 */
+int qc_livre(void)
 {
-    int flag = 0; // Vai indicar se conseguiu executar ou não;
     int i;
-    for(i = 0 ; i < NQC ; i++)
-    {
-        if(qc[i].slot < 0)
-        {
-            qc[i].slot = slot;
-            qc[i].pag = pag;
-            qc[i].chegada++;
-            qc[i].cont = 128;
-            flag = 1;
-        }
+    for (i = 0; i < NQC; i++) {
+        if (qc[i].slot < 0) return i;
     }
-    if(flag = 0)
-    {
-        imp("Erro! Tabela de Quadros cheia");
-    }
+    return -1;
+}
+
+/* Registra a pagina de codigo (slot,pag) como residente. -1 se qc cheia
+   (quadro_obtem(1) garante que ha entrada livre antes de chegar aqui). */
+int qc_registra(int slot, int pag)
+{
+    int i = qc_livre();
+    if (i < 0) return -1;
+    qc[i].slot = slot;
+    qc[i].pag = pag;
+    qc[i].chegada = ordem_chegada;      /* FIFO: ordem de carga */
+    ordem_chegada++;
+    qc[i].cont = 128;                   /* LRU: recem-carregada conta como acessada */
+    return 0;
 }
 
 void qc_remove_slot(int slot)
@@ -390,13 +414,19 @@ void qc_remove_slot(int slot)
     }
 }
 
+int verifica_slot(int i)
+{
+    if (i < 0 || i >= NQC) return 0;    // Índice fora da tabela
+    return qc[i].slot >= 0;             // 1 se ocupada, 0 se livre
+}
+
 int escolhe_vitima(void)
 {
     int melhor = -1;
     int i;
     for(i = 0 ; i < NQC ; i++)
     {
-        if(qc[i].slot < 0) continue;
+        if(!verifica_slot(i)) continue;
         if(melhor < 0)
         {
             melhor = i;
@@ -490,8 +520,21 @@ void carrega_pagina(int prog, int pag, int q)
     int *p;
     int i;
     disco_le(disco[base], disco[base + 1], disco[base + 2] + pag, ptr_para_int(buf_disco));
+    leituras_disco = leituras_disco + 1;
     p = mapeia_janela(q);
     for (i = 0; i < 256; i++) p[i] = buf_disco[i];
+    restaura_janela();
+}
+
+/* A falta de codigo e tratada com P=0. A ponte liga P temporariamente
+   para copiar o buffer pela janela que mapeia o quadro fisico. */
+void carrega_pagina_demanda(int prog, int pag, int q)
+{
+    int base = prog * 4;
+    disco_le(disco[base], disco[base + 1], disco[base + 2] + pag, ptr_para_int(buf_disco));
+    leituras_disco = leituras_disco + 1;
+    pt_kernel[255] = ENTRADA(2, q);
+    copia_pagina_janela(buf_disco);
     restaura_janela();
 }
 
@@ -507,6 +550,7 @@ int salva_pagina(int q, int n)
     restaura_janela();
     swap_endereco(n, &face, &trilha, &setor);
     disco_escreve(face, trilha, setor, ptr_para_int(buf_disco));
+    escritas_disco = escritas_disco + 1;
     return disco_erro();
 }
 
@@ -535,7 +579,8 @@ void confere_swap(void)
     }
 }
 
-#ifdef DEBUG
+#if DEBUG
+
 void teste_swap(void)
 {
     int i;
@@ -581,32 +626,67 @@ void teste_swap(void)
 }
 #endif
 
-int substitui(void)
+/* Escolhe uma pagina de codigo residente (FIFO ou LRU), a tira do dono
+   e devolve o quadro dela (continua marcado como ocupado no bitmap, entao
+   o chamador o reaproveita direto). -1 se nao ha pagina para tirar.
+   Tipo 3 (modificada) vai antes para o swap; tipos 1 e 2 sao descartados,
+   pois a copia no disco continua integra. A entrada que perde o quadro e a
+   da tabela do processo DONO, que pode nao ser o que faltou agora. */
+int substitui(void)// Ver se pega livre
 {
-    int v, s, p, *tpv, e, q, tipo;
+    int v;
+    int s;
+    int p;
+    int *tpv;
+    int e;
+    int q;
+    int tipo;
+
     v = escolhe_vitima();
-    if(v < 0) return -1;
+    if (v < 0) return -1;
 
     s = qc[v].slot;
     p = qc[v].pag;
 
-    *tpv = tabela_do_slot(s);
+    tpv = tabela_do_slot(s);    // Revisar
     e = tpv[p];
-    q = e & 0x1FFF;
-    tipo = (e >> 14) & 3;
+    q = e & 0x1FFF;             // [OLHAR - FEITO] 0001 1111 1111 1111 // Mantém o número do quadro
+    tipo = (e >> 14) & 3;       // [OLHAR - FEITO] Página modificada?
     if (tipo == 3) {
-        if (salva_pagina(q, qc[v].slot * 128 + (p & 127)) != 0) {
+        if (salva_pagina(q, s * 128 + (p & 127)) != 0) {
             imp("[erro de disco no swap]");
             nl();
         }
     }
-    tpv[p] = 0;
+#if DEBUG
+    imp("[subst dono=");
+    impn(tab[s].pid);
+    imp(" pag=");
+    impn(p);
+    imp(" q=");
+    impn(q);
+    imp("]");
+#endif
+    tpv[p] = 0;                          /* marca ausente: refalta se voltar */
     qc[v].slot = -1;
+    hist[tab[s].pid - 1].perdidas = hist[tab[s].pid - 1].perdidas + 1;
     substituicoes++;
     return q;
 }
 
-/** [OLD]
+/* Quadro para uso imediato: livre se houver, senao toma de uma pagina de
+   codigo residente. codigo=1: o quadro vai virar pagina de codigo, entao
+   precisa tambem de entrada livre em qc (se nao houver, substitui, o que
+   libera uma). codigo=0 (dados): so olha o bitmap. -1 = nada a fazer. */
+int quadro_obtem(int codigo)
+{
+    int q = -1;
+    if (codigo == 0 || qc_livre() >= 0) q = quadro_aloca();
+    if (q < 0) q = substitui();
+    return q;
+}
+
+/* [OLD]
 void salva_pagina(int q, int face, int trilha, int setor)
 {
     int *p = mapeia_janela(q);
@@ -615,29 +695,54 @@ void salva_pagina(int q, int face, int trilha, int setor)
     restaura_janela();
     disco_escreve(face, trilha, setor, ptr_para_int(buf_disco));
 }
-/**/
+*/
 
-/* 0 = ok; -1 = programa sem entrada no disco ou faltam quadros */
+/* Entradas de código ficam com tipo 0 e só os dados são alocados */
 int cria_espaco(int slot, int prog)
 {
     int *tp = tabela_do_slot(slot);
     int n_codigo = disco[prog * 4 + 3];
+    int quadros[N_DADOS];      // [CORRECAO] quadros reservados, antes de mapear
     int i;
+    int j;
     int q;
-    if (n_codigo <= 0 || quadros_livres < n_codigo + N_DADOS) return -1;
+    int t;
+
+    if (n_codigo <= 0 || n_codigo > 128) return -1;
+
     for (i = 0; i < 256; i++) tp[i] = 0;
-    for (i = 0; i < n_codigo; i++) {
-        q = quadro_aloca();
-        tp[i] = ENTRADA(1, q);
-        carrega_pagina(prog, i, q);
-    }
+
+    /* codigo: entradas 0..n_codigo-1 ficam tipo 0 (carga por demanda) */
+
+    /* [CORRECAO] 1. reserva os N_DADOS quadros (pode tomar quadro de codigo alheio) */
     for (i = 0; i < N_DADOS; i++) {
-        q = quadro_aloca();
+        q = quadro_obtem(0);
+        if (q < 0) {
+            /* desfaz o que ja pegou: o processo nao nasce */
+            for (j = 0; j < i; j++) quadro_libera(quadros[j]);
+            return -1;
+        }
+        quadros[i] = q;
+    }
+
+    /* [CORRECAO] 2. ordena em ordem crescente (insercao) */
+    for (i = 1; i < N_DADOS; i++) {
+        t = quadros[i];
+        j = i - 1;
+        while (j >= 0 && quadros[j] > t) {
+            quadros[j + 1] = quadros[j];
+            j = j - 1;
+        }
+        quadros[j + 1] = t;
+    }
+
+    /* [CORRECAO] 3. pagina 0 -> menor quadro ... pagina N_DADOS-1 (pilha) -> maior quadro,
+       de modo que o sp inicial fique no ultimo endereco fisico da area do processo */
+    for (i = 0; i < N_DADOS; i++) {
+        q = quadros[i];
         tp[128 + i] = ENTRADA(3, q);
-        /* strings e globais ficam na imagem, no mesmo endereco virtual:
-           as primeiras paginas de dados recebem uma copia dela */
         if (i < n_codigo) {
-            carrega_pagina(prog, i, q);
+            carrega_pagina(prog, i, q);   /* imagem: strings e globais */
         } else {
             zera_quadro(q);
         }
@@ -649,14 +754,24 @@ int cria_espaco(int slot, int prog)
 void monta_quadro_proc(int slot, int arg)
 {
     int *q = tab[slot].quadro;
+    int *tp = tabela_do_slot(slot);     // [CORRECAO] tabela ja montada por cria_espaco
     int i;
+    int ultima;                         // [CORRECAO]
+
     for (i = 0; i < 16; i++) {
         q[i] = 0;
     }
+
+    /* [CORRECAO] ultima pagina de dados realmente mapeada (a da pilha) */
+    ultima = N_DADOS - 1;
+    while (ultima > 0 && tp[128 + ultima] == 0) {
+        ultima = ultima - 1;
+    }
+
     q[0] = arg;
-    q[6] = N_DADOS * 512;
+    q[6] = (ultima + 1) * 512 - 2;      // ultima palavra dessa pagina: 4094
     q[7] = 0;
-    q[12] = ptr_para_int(tabela_do_slot(slot));
+    q[12] = ptr_para_int(tp);
 #ifdef PROC_SUPERVISOR
     q[8] = SR_SUPERVISOR + SR_IO + SR_P;
 #else
@@ -741,7 +856,7 @@ int escalona(void)
 {
     int i;
     if (nfila == 0) { // Se não tem processo na fila
-#ifdef DEBUG
+#if DEBUG
         if (dbg_i == 0) {
             dbg_i = 1;
             imp("[ocioso: nenhum processo pronto]");
@@ -751,13 +866,13 @@ int escalona(void)
         monta_quadro_ocioso(so_q);
         return 0;
     }
-    sai_ocioso(); // Processador sai do estado ocioso
-    i = fila_sai(escolhe()); // Um processo sai da fila e o PID (não sei se é o PID nesse caso, mas é a posição dele na fila de processos) dele retorna
+    sai_ocioso();            // Processador sai do estado ocioso
+    i = fila_sai(escolhe()); // Um processo sai da fila e o PID (não sei se é o PID nesse caso, mas é a posição dele na fila de processos) dele retorna. Aqui, se decide quem vai ser executado
     atual = i;               // Define o processo que vai entrar
     restante = quantum;      // Define o tempo max
     muda_estado(i, ST_EXEC); // Muda o estado pra falar que ta executando
     copia_quadro(so_q, tab[i].quadro); // Puxa o quadro anterior pro quadro que ta sendo mexido
-    return so_q[0];          // Retorna o primeiro registrador do quadro de interrupção
+    return so_q[0];          // Retorna o primeiro registrador do quadro de interrupção, isto é, o r0. Ponte.asm que define o processo à ser mexido, dando ld com QUADRO_INT
 }
 
 /* O processo atual vai bloquear: salva contexto, atualiza prioridade. */
@@ -777,17 +892,20 @@ int cria_processo(int prog, int arg)
 {
     int i;
     struct Hist *s;
-    if (prog < 0 || prog >= N_PROGS) return -1; // Programa não existe
+    if (prog < 0 || prog >= N_PROGS) return -1; // Programa não definido
     if (criados >= MAX_PID) return -1;          // Retorna.Se passou do pid máximo, não da pra criar
     i = acha_livre();                           // procura por um processo livre
     if (i < 0) return -1;                       // Retorna. Se não achou, não cria
-    if (cria_espaco(i, prog) < 0) return -1;
+    if (cria_espaco(i, prog) < 0) {
+        criacoes_negadas = criacoes_negadas + 1;
+        return -1;
+    }
     criados++;                                  // Se achou, define o pid (é sequencial)
     tab[i].pid = criados;                       // atribui o pid
     tab[i].estado = ST_LIVRE;                   // diz que o processo tá livre
     tab[i].motivo = B_NADA;                     // diz que não tá fazendo nada com I/O ou esperando(acho)
     tab[i].prio = 500;                          // tem a mais baixa prioridade (creio)
-    s = &hist[criados - 1];                     // Vai atualizando as coisas do historico do processo (creio)
+    s = &hist[criados - 1];                     // Vai inicializando as coisas do historico do processo (creio)
     s->prog = prog;
     s->vivo = 1;
     s->criado = tempo;
@@ -880,7 +998,7 @@ int sys_le(int a1, int a2)
 
 int sys_escreve(int c, int a2)
 {
-#ifdef DEBUG
+#if DEBUG
     if (dbg_w < 3) {
         dbg_w++;
         imp("[estado console=");
@@ -893,7 +1011,7 @@ int sys_escreve(int c, int a2)
         return 0;
     }
     tab[atual].dado = c;
-#ifdef DEBUG
+#if DEBUG
     imp("[escrita bloqueou]");
 #endif
     bloqueia_atual(B_ESCR);
@@ -905,27 +1023,34 @@ int sys_cria(int prog, int arg)
     return cria_processo(prog, arg);
 }
 
+// Verifica se tem algum processo a ser executado
+int ha_vivos(void)
+{
+    int i;
+    for (i = 0; i < MAX_PROC; i++) {
+        if (tab[i].estado != ST_LIVRE) return 1;
+    }
+    return 0;
+}
+
 /* pid 0 = o proprio processo. -1 se o pid nao existe. */
 int sys_mata(int pid, int a2)
 {
     int i;
-    int era_init;
     if (pid == 0) {
         i = atual;
     } else {
         i = acha_pid(pid);
     }
     if (i < 0) return -1;
-    era_init = (tab[i].pid == 1);
     if (i == atual) {
         termina(i);
         atual = NENHUM;
-        if (era_init) fim_do_sistema();
+        if (ha_vivos() == 0) fim_do_sistema();
         return escalona();
     }
     if (tab[i].estado == ST_PRONTO) remove_da_fila(i);
     termina(i);
-    if (era_init) fim_do_sistema();
     return 0;
 }
 
@@ -951,7 +1076,7 @@ int so_chamada(int *q, int num, int a1, int a2)
 {
     so_q = q;
     conta_int[7] = conta_int[7] + 1;
-#ifdef DEBUG
+#if DEBUG
     if (dbg_n < 12) {
         dbg_n++;
         imp("<sys ");
@@ -970,7 +1095,8 @@ void so_relogio(int *q)
     so_q = q;
     tempo++;
     conta_int[10] = conta_int[10] + 1;
-#ifdef DEBUG
+    if (ALGORITMO == ALG_LRU) envelhece();   /* le e zera os bits de acesso */
+#if DEBUG
     if (tempo <= 3) {
         imp("[tick ");
         impn(tempo);
@@ -1001,26 +1127,39 @@ void so_relogio(int *q)
     }
 }
 
-/* Excecoes 1-5: mata o processo culpado; no kernel, para tudo.
-   Em falta de dados, ip e o da instrucao seguinte. */
-void so_excecao(int *q, int num)
-{
+/* Mata o processo culpado; no kernel, para tudo.
+   Em falta de dados, ip e o da instrucao seguinte.
+   Interrupcao 5 de processo de usuario: se for falta de pagina de
+   codigo legitima, carrega a pagina e retoma no mesmo ip. */
+void so_excecao(int *q, int num){ // Versão nova
+
     so_q = q;
     conta_int[num] = conta_int[num] + 1;
+    if(num == 5 && (q[8] & SR_SUPERVISOR) == 0 && atual != NENHUM){
+    
+        if (trata_falta_codigo(atual, q[7]) == 0) return;   /* rete repete a busca */
+        
+    }
+    
     imp("[excecao ");
     impn(num);
     imp(" ip=");
     impn(q[7]);
-    if ((q[8] & SR_SUPERVISOR) != 0) {
+    
+    if((q[8] & SR_SUPERVISOR) != 0){
+    
         imp(" no kernel]");
         nl();
         hw_halt();
+        
     }
+    
     imp(" pid=");
     impn(tab[atual].pid);
     imp("]");
     nl();
     sys_mata(0, 0);   /* chamada direta: trap aqui destruiria o quadro */
+    
 }
 
 /* Chamado uma vez por _kernel_inicio; q = quadro fixo da interrupcao.
@@ -1035,7 +1174,7 @@ void so_inicia(int *q)
         qc[i].slot = -1;
     }
     monta_tabela_kernel();
-    instala_vetores(ptr_para_int(pt_kernel));  /* antes de ligar P */
+    instala_vetores();  /* handlers usam segmentacao plana com P=0 */
     ativa_paginacao(ptr_para_int(pt_kernel));
     quadros_inicia();
     if (quantum < 1) quantum = 1;
@@ -1051,10 +1190,25 @@ void so_inicia(int *q)
     porta_out(PORTA_REL_LIM_H, periodo >> 8);
     porta_out(PORTA_REL_LIM_L, periodo & 255);
     porta_out(PORTA_INT, porta_in(PORTA_INT) | 5);
+
+    /* TARTARUGA */
     disco[4 * P_TARTARUGA] = 0;      /* face */
     disco[4 * P_TARTARUGA + 1] = 0;  /* trilha */
     disco[4 * P_TARTARUGA + 2] = 0;  /* setor inicial */
     disco[4 * P_TARTARUGA + 3] = 2;  /* páginas */
+
+    /* LEBRE */
+    disco[4 * P_LEBRE] = 0;      /* face */
+    disco[4 * P_LEBRE + 1] = 0;  /* trilha */
+    disco[4 * P_LEBRE + 2] = 2;  /* setor inicial */
+    disco[4 * P_LEBRE + 3] = 2;  /* páginas */
+
+    /* fabrica *
+    disco[4 * P_FABRICA] = 0;      //face 
+    disco[4 * P_FABRICA + 1] = 0;  // trilha 
+    disco[4 * P_FABRICA + 2] = 2;  // setor inicial 
+    disco[4 * P_FABRICA + 3] = 2;  // páginas 
+    /**/
 
     /* Para Gravação */
 
@@ -1067,13 +1221,14 @@ void so_inicia(int *q)
 
     confere_swap();
 
-#ifdef DEBUG
+#if DEBUG
     teste_swap();
 #endif
 
-    cria_processo(P_TARTARUGA, 0);
+    cria_processo(P_TARTARUGA, 0); // São 0 porque tão entrando na mão, pela primeira vez
+    cria_processo(P_LEBRE, 0);
     escalona();
-#ifdef DEBUG
+#if DEBUG
     imp("[so_inicia ok: init pronto, ip=");
     impn(so_q[7]);
     imp("]");
@@ -1174,17 +1329,53 @@ void relatorio(void)
     nl();
     imp("(tempos em ticks; P=pronto B=bloqueado E=executando)");
     nl();
-    imp("algoritmo: ");
-    impn(ALGORITMO);
+    imp("algoritmo de substituicao: ");
+    if (ALGORITMO == ALG_LRU) {
+        imp("LRU (envelhecimento)");
+    } else {
+        imp("FIFO");
+    }
     nl();
-    imp("limite quadros: ");
-    impn(LIMITE_QUADROS);
+    imp("quadros: limite=");
+    impn(limite_efetivo);
+    imp(" pico de uso=");
+    impn(limite_efetivo - min_livres);
+    imp(" livres no fim=");
+    impn(quadros_livres);
     nl();
-    imp("faltas totais: ");
+    imp("faltas de pagina: ");
     impn(faltas_total);
-    nl();
-    imp("substituições: ");
+    imp("  substituicoes: ");
     impn(substituicoes);
+    imp("  leituras de disco: ");
+    impn(leituras_disco);
+    imp("  escritas (swap): ");
+    impn(escritas_disco);
+    nl();
+    imp("mortes por falta de quadro: ");
+    impn(mortes_sem_quadro);
+    imp("  criacoes negadas: ");
+    impn(criacoes_negadas);
+    nl();
+    imp("tempo (contador_tiques): ");
+    impn(hw_tiques());
+    imp(" tiques de ");
+    impn(periodo);
+    imp(" instr");
+    nl();
+    /* linha unica, facil de colar em planilha nas varreduras */
+    imp("RESULTADO alg=");
+    impn(ALGORITMO);
+    imp(" limite=");
+    impn(limite_efetivo);
+    imp(" faltas=");
+    impn(faltas_total);
+    imp(" subst=");
+    impn(substituicoes);
+    imp(" tiques=");
+    impn(hw_tiques());
+    imp(" mortes=");
+    impn(mortes_sem_quadro + criacoes_negadas);
     nl();
 
     for (p = 0; p < criados; p++) {
@@ -1222,8 +1413,14 @@ void relatorio(void)
         impn(s->t[ST_EXEC]);
         imp(" faltas: ");
         impn(s->faltas);
+        imp(" perdidas: ");
+        impn(s->perdidas);
         nl();
     }
+
+    #if DEBUG
+    imp("EU EXISTO!");
+    #endif
 }
 
 void ocioso(void)
@@ -1231,116 +1428,48 @@ void ocioso(void)
     for (;;) { }
 }
 
-/* Entradas de código ficam com tipo 0 e só os dados são alocados */
-
-int cria_espaco(int slot, int prog){ // Versão nova
-
-    int *tp = tabela_do_slot(slot);
-    int n_codigo = disco[prog * 4 + 3];
-    int i;
-    int q;
-    
-    if(n_codigo <= 0 || n_codigo > 128) return -1;
-    
-    if(quadros_livres < N_DADOS) return -1;
-    
-    for(i = 0; i < 256; i++) tp[i] = 0;
-    
-    /* codigo: entradas 0..n_codigo-1 ficam tipo 0 (carga por demanda) */
-    for(i = 0; i < N_DADOS; i++){
-    
-        q = quadro_aloca();
-        tp[128 + i] = ENTRADA(3, q);
-        
-        if(i < n_codigo){
-        
-            carrega_pagina(prog, i, q);   /* imagem: strings e globais */
-            
-        }else{
-        
-            zera_quadro(q);
-            
-        }
-        
-    }
-    
-    return 0;
-    
-}
-
 /* Falta de pagina de codigo. Devolve 0 se atendeu (retoma no mesmo ip)
-   e -1 se for acesso ilegal (o chamador termina o processo). */
-int trata_falta_codigo(int slot, int ip){
-
+   e -1 se for acesso ilegal ou nao houver quadro (o chamador termina o
+   processo). */
+int trata_falta_codigo(int slot, int ip)
+{
     int *tp = tabela_do_slot(slot);
     int pag = (ip >> 9) & 127;
-    int prog = hist[tab[slot].pid - 1].prog;
+    int pid = tab[slot].pid;
+    int prog = hist[pid - 1].prog;
     int n_codigo = disco[prog * 4 + 3];
     int q;
-    
+
     /* Em falta de busca, ip e o endereco que faltou, entao a pagina dele
        esta ausente. Se esta presente, o ip e o da instrucao seguinte a
        um acesso de DADOS que faltou: ilegal, pois todos os dados foram
        mapeados na criacao. */
-       
     if (tp[pag] != 0) return -1;
     if (pag >= n_codigo) return -1;      /* alem do tamanho do programa */
-    
-    q = quadro_aloca();
-    if (q < 0) q = substitui();
-    if (q < 0) return -1;                /* Parte III: aqui entra a substituicao */
- 
-    carrega_pagina(prog, pag, q);        /* leitura sincrona, setor por pagina */
+
+    q = quadro_obtem(1);                 /* livre, ou tira de outra pagina */
+    if (q < 0) {
+        mortes_sem_quadro = mortes_sem_quadro + 1;
+        imp("[sem quadro para pid=");
+        impn(pid);
+        imp("]");
+        nl();
+        return -1;
+    }
+
+    carrega_pagina_demanda(prog, pag, q);
     tp[pag] = ENTRADA(1, q);
     qc_registra(slot, pag);
-    hist[tab[slot].pid -1].faltas++;
+    hist[pid - 1].faltas = hist[pid - 1].faltas + 1;
     faltas_total++;
 
-#ifdef DEBUG
-
+#if DEBUG
     imp("[falta cod pid=");
-    impn(tab[slot].pid);
+    impn(pid);
     imp(" pag=");
     impn(pag);
     imp("]");
-    
 #endif
 
     return 0;
-    
-}
-
-/* Mata o processo culpado; no kernel, para tudo.
-   Em falta de dados, ip e o da instrucao seguinte.
-   Interrupcao 5 de processo de usuario: se for falta de pagina de
-   codigo legitima, carrega a pagina e retoma no mesmo ip. */
-void so_excecao(int *q, int num){ // Versão nova
-
-    so_q = q;
-    conta_int[num] = conta_int[num] + 1;
-    if(num == 5 && (q[8] & SR_SUPERVISOR) == 0 && atual != NENHUM){
-    
-        if (trata_falta_codigo(atual, q[7]) == 0) return;   /* rete repete a busca */
-        
-    }
-    
-    imp("[excecao ");
-    impn(num);
-    imp(" ip=");
-    impn(q[7]);
-    
-    if((q[8] & SR_SUPERVISOR) != 0){
-    
-        imp(" no kernel]");
-        nl();
-        hw_halt();
-        
-    }
-    
-    imp(" pid=");
-    impn(tab[atual].pid);
-    imp("]");
-    nl();
-    sys_mata(0, 0);   /* chamada direta: trap aqui destruiria o quadro */
-    
 }
