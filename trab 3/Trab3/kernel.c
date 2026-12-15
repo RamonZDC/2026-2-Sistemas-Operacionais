@@ -917,6 +917,18 @@ int cria_processo(int prog, int arg)
     return criados;                             // retorna o pid
 }
 
+int cria_boot(int prog, int arg)
+{
+    int pid = cria_processo(prog, arg);
+    if (pid < 0) {
+        imp("[falha ao iniciar processo]");
+        nl();
+        hw_halt();
+        return -1;
+    }
+    return pid;
+}
+
 void monta_tabela_kernel(void)
 {
     int i;
@@ -1191,24 +1203,35 @@ void so_inicia(int *q)
     porta_out(PORTA_REL_LIM_L, periodo & 255);
     porta_out(PORTA_INT, porta_in(PORTA_INT) | 5);
 
-    /* TARTARUGA */
-    disco[4 * P_TARTARUGA] = 0;      /* face */
-    disco[4 * P_TARTARUGA + 1] = 0;  /* trilha */
-    disco[4 * P_TARTARUGA + 2] = 0;  /* setor inicial */
-    disco[4 * P_TARTARUGA + 3] = 2;  /* páginas */
+    /* TARTARUGA: face 0, trilha 0, setor 0 */
+    disco[4 * P_TARTARUGA] = 0;
+    disco[4 * P_TARTARUGA + 1] = 0;
+    disco[4 * P_TARTARUGA + 2] = 0;
+    disco[4 * P_TARTARUGA + 3] = 2;
 
-    /* LEBRE */
-    disco[4 * P_LEBRE] = 0;      /* face */
-    disco[4 * P_LEBRE + 1] = 0;  /* trilha */
-    disco[4 * P_LEBRE + 2] = 2;  /* setor inicial */
-    disco[4 * P_LEBRE + 3] = 2;  /* páginas */
+    /* LEBRE: face 0, trilha 0, setor 2 */
+    disco[4 * P_LEBRE] = 0;
+    disco[4 * P_LEBRE + 1] = 0;
+    disco[4 * P_LEBRE + 2] = 2;
+    disco[4 * P_LEBRE + 3] = 2;
 
-    /* fabrica *
-    disco[4 * P_FABRICA] = 0;      //face 
-    disco[4 * P_FABRICA + 1] = 0;  // trilha 
-    disco[4 * P_FABRICA + 2] = 2;  // setor inicial 
-    disco[4 * P_FABRICA + 3] = 2;  // páginas 
-    /**/
+    /* CONTADOR: face 0, trilha 0, setor 4 */
+    disco[4 * P_CONTADOR] = 0;
+    disco[4 * P_CONTADOR + 1] = 0;
+    disco[4 * P_CONTADOR + 2] = 4;
+    disco[4 * P_CONTADOR + 3] = 2;
+
+    /* IMORTAL: face 0, trilha 0, setor 6 */
+    disco[4 * P_IMORTAL] = 0;
+    disco[4 * P_IMORTAL + 1] = 0;
+    disco[4 * P_IMORTAL + 2] = 6;
+    disco[4 * P_IMORTAL + 3] = 2;
+
+    /* CARRASCO: face 0, trilha 0, setor 8 */
+    disco[4 * P_CARRASCO] = 0;
+    disco[4 * P_CARRASCO + 1] = 0;
+    disco[4 * P_CARRASCO + 2] = 8;
+    disco[4 * P_CARRASCO + 3] = 2;
 
     /* Para Gravação */
 
@@ -1225,8 +1248,11 @@ void so_inicia(int *q)
     teste_swap();
 #endif
 
-    cria_processo(P_TARTARUGA, 0); // São 0 porque tão entrando na mão, pela primeira vez
-    cria_processo(P_LEBRE, 0);
+    cria_boot(P_TARTARUGA, 0);
+    cria_boot(P_LEBRE, 0);
+    cria_boot(P_CONTADOR, 0);
+    i = cria_boot(P_IMORTAL, 0); // O i aqui é só o pid para o carrasco matar
+    cria_boot(P_CARRASCO, i);
     escalona();
 #if DEBUG
     imp("[so_inicia ok: init pronto, ip=");
